@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in live tests (`GROKBOT_LIVE=1`) that run `status` and `list` against the signed-in app.
 - Report the box state in `status` after waking the box, not before.
 - Support Linux sessions on KDE. The CLI reads the app files from `$XDG_CONFIG_HOME/Grok Bot` and the key from KWallet.
 - Send the installed app version from `desktop-status.json` as the client version. The backend rejects the old hardcoded `0.30.0` with HTTP 401.

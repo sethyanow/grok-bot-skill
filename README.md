@@ -112,6 +112,17 @@ Tests use synthetic credentials and simulated HTTP responses. They do not
 access your keyring, contact Grok Bot, or send messages. OpenSSL is required
 for the encrypted-session fixtures.
 
+The live tests in `scripts/test_live.py` are skipped by default. They run
+`status` and `list` against your signed-in Grok Bot app and check that no
+credential appears in the output. They never send messages or change bots, but
+they wake a hibernated cloud computer:
+
+```bash
+GROKBOT_LIVE=1 python3 -m unittest discover -s scripts -p 'test_live.py' -v
+```
+
+If the computer is still starting, they fail with a hint. Wait for it to run, then try again.
+
 ## Why this exists
 
 Grok Bot teammates live on a shared cloud computer. The official path is the desktop app. This skill lets your coding agent:
