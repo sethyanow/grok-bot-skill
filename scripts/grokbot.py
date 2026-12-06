@@ -380,8 +380,9 @@ def _entry_text(entry: dict[str, Any]) -> str:
 def cmd_status(_: argparse.Namespace) -> None:
     access = _decrypt_access_token()
     access_status = _connect(access, "aiserver.v1.DashboardService", "GetSandAccessStatus", {})
-    run_state = _connect(access, "aiserver.v1.GrokBotService", "GetSandBoxRunState", {})
     box = _ensure_box(access)
+    # Read after EnsureSandBox, which wakes a hibernated box.
+    run_state = _connect(access, "aiserver.v1.GrokBotService", "GetSandBoxRunState", {})
     try:
         health = _gateway_get(box, "/health")
     except GrokBotError as exc:

@@ -293,6 +293,13 @@ class StatusTest(unittest.TestCase):
                 self.assertEqual(output["box"], "SAND_BOX_RUN_STATE_RUNNING")
                 self.assertTrue(output["health"]["ok"])
 
+    def test_status_reports_box_state_after_waking_it(self):
+        bot = FakeGrokBot()
+        bot.run_state = "SAND_BOX_RUN_STATE_HIBERNATED"
+        code, output, _ = bot.run("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(output["box"], "SAND_BOX_RUN_STATE_RUNNING")
+
     def test_list_returns_bots(self):
         code, output, _ = FakeGrokBot().run("list")
         self.assertEqual(code, 0)
