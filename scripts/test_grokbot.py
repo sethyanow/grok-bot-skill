@@ -115,10 +115,96 @@ class FakeBackend:
         route = self.routes[path]
         body = json.loads(request.data) if request.data else None
         reply = route(body) if callable(route) else route
-        return io.BytesIO(json.dumps(reply).encode())
+        return io.BytesIO(reply if isinstance(reply, FakeBackend.Raw) else json.dumps(reply).encode())
+
+    @staticmethod
+    def fail(error):
+        def route(_):
+            raise error
+        return route
+
+    @staticmethod
+    def raw(payload):
+        return lambda _: FakeBackend.Raw(payload)
+
+    class Raw(bytes):
+        pass
 
     def requests_to(self, path):
         return [r for r in self.requests if urllib.parse.urlsplit(r.full_url).path == path]
+
+
+class FakeGrokBot:
+    """A signed-in Grok Bot app and its backend, faked at the file, keyring and HTTP boundaries.
+
+    A sent message starts a turn. Each listAgents call takes the next value from turn_states
+    as the bot's isRunning. The bot replies when the turn ends after it was seen running.
+    """
+
+    MESSAGE_ID = "a6eb9092-1043-4839-a057-27c59f12872a"
+    SECRETS = ("synthetic-access-token", "fake-gateway-token", "fake-port-token", "gateway.invalid")
+
+    def __init__(self, *, ensure_reply=ENSURE_SANDBOX_REPLY):
+        self.agents = [{"id": "agent-1", "name": "Reed", "isRunning": False}]
+        self.transcript = [{"id": "old-1", "kind": "message", "role": "assistant", "text": "Earlier reply"}]
+        self.delivery = "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX"
+        self.turn_states = [False, True, False]
+        self.turn = []
+        self.gateway_fails_after_send = False
+        self.run_state = "SAND_BOX_RUN_STATE_RUNNING"
+        self.backend = FakeBackend({
+            "/aiserver.v1.DashboardService/GetSandAccessStatus": {"state": "SAND_ACCESS_STATE_GRANTED"},
+            "/aiserver.v1.GrokBotService/GetSandBoxRunState": lambda _: {"state": self.run_state},
+            "/aiserver.v1.GrokBotService/EnsureSandBox": lambda _: self.ensure(ensure_reply),
+            "/aiserver.v1.GrokBotService/SendGrokBotUserMessage": self.receive,
+            "/health": {"ok": True, "isBusy": False, "activeAgentId": "agent-1"},
+            "/api/listAgents": lambda _: {"agents": self.list_agents()},
+            "/api/getAgentTranscript": lambda _: {"entries": list(self.transcript)},
+        })
+
+    def ensure(self, reply):
+        self.run_state = "SAND_BOX_RUN_STATE_RUNNING"
+        return reply
+
+    def receive(self, body):
+        self.transcript.append({"id": body["messageId"], "kind": "message", "role": "user", "text": body["text"]})
+        self.turn = list(self.turn_states)
+        self.seen_running = False
+        return {"delivery": self.delivery}
+
+    def list_agents(self):
+        if self.gateway_fails_after_send and self.turn:
+            raise urllib.error.URLError("private-url")
+        if self.turn:
+            running = self.turn.pop(0)
+            self.seen_running = self.seen_running or running
+            self.agents[0]["isRunning"] = running
+            if self.seen_running and not running:
+                self.turn = []
+                self.transcript.append({"id": "reply-1", "kind": "message", "role": "assistant", "text": "Done"})
+        return [dict(agent) for agent in self.agents]
+
+    def run(self, *argv, platform="linux"):
+        """Run the CLI. Return the exit code, parsed stdout, and stderr."""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with AppHome(platform) as app, patch.object(grokbot.urllib.request, "urlopen", self.backend), patch.object(
+            grokbot.sys, "argv", ["grokbot.py", *argv]
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            app.write("sand-secrets.json", accounts_store(MAC_TOKEN if platform == "darwin" else LINUX_TOKEN))
+            app.write("desktop-status.json", {"appVersion": "1.7.0"})
+            try:
+                grokbot.main()
+            except SystemExit as exc:
+                code = exc.code
+        output = json.loads(stdout.getvalue()) if stdout.getvalue() else None
+        return code, output, stderr.getvalue()
+
+    def send_message(self, command="send", **options):
+        args = [command, "--name", "Reed", "--prompt", "Hello", "--message-id", self.MESSAGE_ID]
+        for name, value in options.items():
+            args += ["--" + name.replace("_", "-"), str(value)]
+        return self.run(*args)
 
 
 class SessionTest(unittest.TestCase):
@@ -197,147 +283,36 @@ class SessionTest(unittest.TestCase):
             grokbot._decrypt_access_token()
 
 
-class MessageTest(unittest.TestCase):
-    def send(self, delivery, *, command="send", message_id=None):
-        agent = {"id": "agent-1", "name": "Reed", "isRunning": False}
-        box = {"gateway_url": "https://example.invalid", "gateway_token": "fake", "network_token": "fake"}
-        response = io.BytesIO(json.dumps({"delivery": delivery}).encode())
-        args = argparse.Namespace(id=None, name="Reed", prompt="Hello", message_id=message_id, timeout=0.03, poll=0.01)
-        output = io.StringIO()
-        with patch.object(grokbot, "_session", return_value=("fake-access", box)), patch.object(
-            grokbot, "_list_agents", return_value=[agent]
-        ), patch.object(grokbot, "_transcript_entries", return_value=[]), patch.object(
-            grokbot, "_gateway", return_value=[]
-        ), patch.object(grokbot.urllib.request, "urlopen", return_value=response) as request, contextlib.redirect_stdout(output):
-            getattr(grokbot, "cmd_" + command)(args)
-        self.assertIsNotNone(request.call_args, "Message must use the backend service")
-        return json.loads(output.getvalue()), request.call_args.args[0]
+class StatusTest(unittest.TestCase):
+    def test_status_reports_access_box_and_health(self):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform):
+                code, output, _ = FakeGrokBot().run("status", platform=platform)
+                self.assertEqual(code, 0)
+                self.assertEqual(output["access"], "SAND_ACCESS_STATE_GRANTED")
+                self.assertEqual(output["box"], "SAND_BOX_RUN_STATE_RUNNING")
+                self.assertTrue(output["health"]["ok"])
 
-    def test_send_uses_current_endpoint_and_preserves_message_id(self):
-        message_id = "a6eb9092-1043-4839-a057-27c59f12872a"
-        output, request = self.send(2, message_id=message_id)
-        self.assertTrue(output["accepted"])
-        self.assertEqual(output["messageId"], message_id)
-        self.assertEqual(request.full_url, grokbot.BACKEND + "/aiserver.v1.GrokBotService/SendGrokBotUserMessage")
-        body = json.loads(request.data)
-        self.assertEqual(body["agentId"], "agent-1")
-        self.assertEqual(body["text"], "Hello")
-        self.assertEqual(body["messageId"], message_id)
-        self.assertGreater(int(body["sentAtMs"]), 0)
+    def test_list_returns_bots(self):
+        code, output, _ = FakeGrokBot().run("list")
+        self.assertEqual(code, 0)
+        self.assertEqual([(bot["id"], bot["name"]) for bot in output], [("agent-1", "Reed")])
 
-    def test_all_accepted_delivery_values(self):
-        for delivery in (1, 2, 3, "ACCEPTED_BOX", "ACCEPTED_TEMPORAL", "DUPLICATE",
-                         "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX",
-                         "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL",
-                         "GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE"):
-            with self.subTest(delivery=delivery):
-                output, _ = self.send(delivery)
-                self.assertTrue(output["accepted"])
-                self.assertEqual(str(uuid.UUID(output["messageId"])), output["messageId"])
-
-    def test_refused_unknown_and_malformed_delivery_fail(self):
-        for delivery in (0, 4, "REFUSED", "UNSPECIFIED", None, True, [], {}):
-            with self.subTest(delivery=delivery), self.assertRaises(grokbot.GrokBotError):
-                self.send(delivery)
-
-    def test_chat_uses_same_transport_and_returns_message_id(self):
-        message_id = "a6eb9092-1043-4839-a057-27c59f12872a"
-        output, request = self.send("DUPLICATE", command="chat", message_id=message_id)
-        self.assertEqual(output["messageId"], message_id)
-        self.assertEqual(json.loads(request.data)["messageId"], message_id)
-
-
-class ChatWaitTest(unittest.TestCase):
-    def chat(self, states, *, timeout=90):
-        agent = {"id": "agent-1", "name": "Reed", "isRunning": False}
-        rows = [[agent]] + [[dict(agent, isRunning=running)] for running in states]
-        args = argparse.Namespace(id=None, name="Reed", prompt="Hello", message_id="a6eb9092-1043-4839-a057-27c59f12872a", timeout=timeout, poll=2)
-        output = io.StringIO()
-        with patch.object(grokbot, "_session", return_value=("fake", {})), patch.object(
-            grokbot, "_list_agents", side_effect=rows
-        ) as listed, patch.object(grokbot, "_gateway", return_value=[]), patch.object(
-            grokbot, "_connect", return_value={"delivery": "ACCEPTED_TEMPORAL"}
-        ), patch.object(grokbot.time, "monotonic", side_effect=[0, 0, 2, 4]), patch.object(
-            grokbot.time, "sleep"
-        ), contextlib.redirect_stdout(output):
-            grokbot.cmd_chat(args)
-        return json.loads(output.getvalue()), listed.call_count
-
-    def test_queued_message_waits_through_initial_idle_state(self):
-        output, polls = self.chat([False, True, False])
-        self.assertEqual(polls, 4)
-        self.assertFalse(output["stillRunning"])
-        self.assertFalse(output["timedOut"])
-
-    def test_no_observed_run_is_reported_as_unconfirmed_timeout(self):
-        output, polls = self.chat([False, False], timeout=3)
-        self.assertEqual(polls, 3)
-        self.assertTrue(output["timedOut"])
-        self.assertFalse(output["stillRunning"])
-
-    def test_poll_failure_retains_accepted_message_id(self):
-        agent = {"id": "agent-1", "name": "Reed"}
-        args = argparse.Namespace(id=None, name="Reed", prompt="Hello", message_id="a6eb9092-1043-4839-a057-27c59f12872a", timeout=1, poll=0.01)
-        with patch.object(grokbot, "_session", return_value=("fake", {})), patch.object(
-            grokbot, "_list_agents", side_effect=[[agent], grokbot.GrokBotError("network error")]
-        ), patch.object(grokbot, "_gateway", return_value=[]), patch.object(
-            grokbot, "_connect", return_value={"delivery": 2}
-        ), patch.object(grokbot.time, "sleep"), self.assertRaises(grokbot.GrokBotError) as caught:
-            grokbot.cmd_chat(args)
-        self.assertIn(args.message_id, str(caught.exception))
-        self.assertIn("accepted", str(caught.exception))
-
-
-class ErrorTest(unittest.TestCase):
-    def test_send_timeout_includes_reusable_message_id(self):
-        message_id = "a6eb9092-1043-4839-a057-27c59f12872a"
-        with patch.object(grokbot.urllib.request, "urlopen", side_effect=TimeoutError("private-url")), self.assertRaises(grokbot.GrokBotError) as caught:
-            grokbot._send_prompt("fake", "agent-1", "Hello", message_id)
-        self.assertIn("--message-id " + message_id, str(caught.exception))
-        self.assertNotIn("private-url", str(caught.exception))
-
-    def test_http_error_does_not_echo_credentials(self):
-        error = urllib.error.HTTPError("https://private.invalid", 403, "secret", {}, io.BytesIO(b'{"code":"permission_denied","message":"secret"}'))
-        with patch.object(grokbot.urllib.request, "urlopen", side_effect=error), self.assertRaises(grokbot.GrokBotError) as caught:
-            grokbot._connect("fake", "Service", "Method")
-        self.assertIn("HTTP 403: permission_denied", str(caught.exception))
-        self.assertNotIn("secret", str(caught.exception))
-        self.assertNotIn("private.invalid", str(caught.exception))
-
-    def test_untrusted_errors_do_not_echo_response_content(self):
-        for raw in ("private-token", '"private-token"', '["private-token"]',
-                    '{"message":"private-token","details":[{"debug":{"error":"private-token"}}]}',
-                    '{"error":"private-token"}', '{"code":"private-token"}'):
-            with self.subTest(raw=raw):
-                self.assertNotIn("private-token", grokbot._safe_error(raw))
-
-    def test_known_error_codes_remain_actionable(self):
-        self.assertIn("permission_denied", grokbot._safe_error('{"code":"permission_denied"}'))
-
-    def test_network_and_invalid_json_errors_are_controlled(self):
-        box = {"gateway_url": "https://example.invalid", "gateway_token": "fake", "network_token": "fake"}
-        calls = (lambda: grokbot._connect("fake", "Service", "Method"),
-                 lambda: grokbot._gateway(box, "/api/listAgents"),
-                 lambda: grokbot._gateway_get(box, "/health"))
-        for call in calls:
-            for error in (urllib.error.URLError("private-url"), TimeoutError("private-url")):
-                with self.subTest(call=call, error=error):
-                    with patch.object(grokbot.urllib.request, "urlopen", side_effect=error), self.assertRaises(grokbot.GrokBotError) as caught:
-                        call()
-                    self.assertNotIn("private-url", str(caught.exception))
-            with patch.object(grokbot.urllib.request, "urlopen", return_value=io.BytesIO(b"not-json")), self.assertRaises(grokbot.GrokBotError):
-                call()
+    def test_output_never_contains_credentials(self):
+        for argv in (["status"], ["list"], ["transcript", "--name", "Reed"]):
+            with self.subTest(argv=argv):
+                bot = FakeGrokBot()
+                _, output, stderr = bot.run(*argv)
+                for secret in FakeGrokBot.SECRETS:
+                    self.assertNotIn(secret, json.dumps(output) + stderr)
 
 
 class GatewayAuthTest(unittest.TestCase):
-    def gateway_headers(self, reply):
-        backend = FakeBackend({
-            "/aiserver.v1.GrokBotService/EnsureSandBox": reply,
-            "/api/listAgents": {"agents": []},
-        })
-        with patch.object(grokbot.urllib.request, "urlopen", backend):
-            grokbot._list_agents(grokbot._ensure_box("fake-access"))
-        (request,) = backend.requests_to("/api/listAgents")
+    def gateway_headers(self, ensure_reply):
+        bot = FakeGrokBot(ensure_reply=ensure_reply)
+        code, _, stderr = bot.run("list")
+        self.assertEqual(code, 0, stderr)
+        (request,) = bot.backend.requests_to("/api/listAgents")
         return {name.lower(): value for name, value in request.header_items()}
 
     def test_port_token_reply_authenticates_gateway_with_port_token(self):
@@ -347,15 +322,149 @@ class GatewayAuthTest(unittest.TestCase):
         self.assertNotIn("x-anyrun-network-token", headers)
 
     def test_network_token_reply_authenticates_gateway_with_network_token(self):
-        reply = dict(ENSURE_SANDBOX_REPLY, networkToken="fake-network-token", gatewayPortToken="")
-        headers = self.gateway_headers(reply)
+        headers = self.gateway_headers(dict(ENSURE_SANDBOX_REPLY, networkToken="fake-network-token", gatewayPortToken=""))
         self.assertEqual(headers["x-anyrun-network-token"], "fake-network-token")
         self.assertNotIn("x-anyrun-port-token", headers)
 
     def test_reply_without_gateway_credentials_is_reported_as_starting(self):
-        reply = dict(ENSURE_SANDBOX_REPLY, gatewayPortToken="", gatewayToken="")
-        with self.assertRaisesRegex(grokbot.GrokBotError, "starting"):
-            self.gateway_headers(reply)
+        bot = FakeGrokBot(ensure_reply=dict(ENSURE_SANDBOX_REPLY, gatewayPortToken="", gatewayToken=""))
+        code, _, stderr = bot.run("list")
+        self.assertEqual(code, 1)
+        self.assertIn("starting", json.loads(stderr)["error"])
+
+
+class SendTest(unittest.TestCase):
+    def test_send_delivers_through_backend_and_preserves_message_id(self):
+        bot = FakeGrokBot()
+        code, output, _ = bot.send_message()
+        self.assertEqual(code, 0)
+        self.assertTrue(output["accepted"])
+        self.assertEqual(output["messageId"], FakeGrokBot.MESSAGE_ID)
+        (request,) = bot.backend.requests_to("/aiserver.v1.GrokBotService/SendGrokBotUserMessage")
+        self.assertTrue(request.full_url.startswith(grokbot.BACKEND))
+        body = json.loads(request.data)
+        self.assertEqual(body["agentId"], "agent-1")
+        self.assertEqual(body["text"], "Hello")
+        self.assertEqual(body["messageId"], FakeGrokBot.MESSAGE_ID)
+        self.assertGreater(int(body["sentAtMs"]), 0)
+
+    def test_send_without_message_id_generates_one(self):
+        bot = FakeGrokBot()
+        code, output, _ = bot.run("send", "--name", "Reed", "--prompt", "Hello")
+        self.assertEqual(code, 0)
+        self.assertEqual(str(uuid.UUID(output["messageId"])), output["messageId"])
+
+    def test_all_accepted_delivery_values(self):
+        for delivery in (1, 2, 3, "ACCEPTED_BOX", "ACCEPTED_TEMPORAL", "DUPLICATE",
+                         "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX",
+                         "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL",
+                         "GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE"):
+            with self.subTest(delivery=delivery):
+                bot = FakeGrokBot()
+                bot.delivery = delivery
+                code, output, _ = bot.send_message()
+                self.assertEqual(code, 0)
+                self.assertTrue(output["accepted"])
+
+    def test_refused_unknown_and_malformed_delivery_fail(self):
+        for delivery in (0, 4, "REFUSED", "UNSPECIFIED", None, True, [], {}):
+            with self.subTest(delivery=delivery):
+                bot = FakeGrokBot()
+                bot.delivery = delivery
+                code, _, stderr = bot.send_message()
+                self.assertEqual(code, 1)
+                self.assertIn(FakeGrokBot.MESSAGE_ID, json.loads(stderr)["error"])
+
+    def test_network_failure_during_send_includes_reusable_message_id(self):
+        bot = FakeGrokBot()
+        bot.backend.routes["/aiserver.v1.GrokBotService/SendGrokBotUserMessage"] = FakeBackend.fail(TimeoutError("private-url"))
+        code, _, stderr = bot.send_message()
+        self.assertEqual(code, 1)
+        self.assertIn("--message-id " + FakeGrokBot.MESSAGE_ID, stderr)
+        self.assertNotIn("private-url", stderr)
+
+
+class ChatTest(unittest.TestCase):
+    def test_chat_waits_through_queued_idle_state_and_returns_reply(self):
+        bot = FakeGrokBot()
+        code, output, _ = bot.send_message("chat", poll=0.001, timeout=30)
+        self.assertEqual(code, 0)
+        self.assertEqual(output["messageId"], FakeGrokBot.MESSAGE_ID)
+        self.assertFalse(output["timedOut"])
+        self.assertFalse(output["stillRunning"])
+        self.assertIn("Done", [entry["text"] for entry in output["newEntries"]])
+        self.assertNotIn("Earlier reply", [entry["text"] for entry in output["newEntries"]])
+
+    def test_no_observed_run_is_reported_as_unconfirmed_timeout(self):
+        bot = FakeGrokBot()
+        bot.turn_states = [False] * 100_000
+        code, output, _ = bot.send_message("chat", poll=0.001, timeout=0.05)
+        self.assertEqual(code, 0)
+        self.assertTrue(output["timedOut"])
+        self.assertFalse(output["stillRunning"])
+
+    def test_still_running_bot_is_reported(self):
+        bot = FakeGrokBot()
+        bot.turn_states = [True] * 100_000
+        code, output, _ = bot.send_message("chat", poll=0.001, timeout=0.05)
+        self.assertEqual(code, 0)
+        self.assertTrue(output["timedOut"])
+        self.assertTrue(output["stillRunning"])
+
+    def test_poll_failure_retains_accepted_message_id(self):
+        bot = FakeGrokBot()
+        bot.gateway_fails_after_send = True
+        code, _, stderr = bot.send_message("chat", poll=0.001, timeout=30)
+        self.assertEqual(code, 1)
+        error = json.loads(stderr)["error"]
+        self.assertIn(FakeGrokBot.MESSAGE_ID, error)
+        self.assertIn("accepted", error)
+        self.assertNotIn("private-url", error)
+
+
+class ErrorTest(unittest.TestCase):
+    ROUTES = (
+        "/aiserver.v1.DashboardService/GetSandAccessStatus",
+        "/aiserver.v1.GrokBotService/EnsureSandBox",
+        "/api/listAgents",
+    )
+
+    def run_with_failure(self, route, failure):
+        bot = FakeGrokBot()
+        bot.backend.routes[route] = failure
+        argv = ["status"] if "Dashboard" in route else ["list"]
+        code, output, stderr = bot.run(*argv)
+        self.assertEqual(code, 1)
+        self.assertIsNone(output)
+        return json.loads(stderr)["error"]
+
+    def test_network_errors_are_controlled(self):
+        for route in self.ROUTES:
+            for error in (urllib.error.URLError("private-url"), TimeoutError("private-url")):
+                with self.subTest(route=route, error=error):
+                    self.assertNotIn("private-url", self.run_with_failure(route, FakeBackend.fail(error)))
+
+    def test_invalid_json_is_controlled(self):
+        for route in self.ROUTES:
+            with self.subTest(route=route):
+                self.assertIn("invalid JSON", self.run_with_failure(route, FakeBackend.raw(b"not-json")))
+
+    def test_http_error_keeps_known_code_and_drops_server_text(self):
+        error = urllib.error.HTTPError(
+            "https://private.invalid", 403, "secret", {}, io.BytesIO(b'{"code":"permission_denied","message":"secret"}')
+        )
+        message = self.run_with_failure("/api/listAgents", FakeBackend.fail(error))
+        self.assertIn("HTTP 403: permission_denied", message)
+        self.assertNotIn("secret", message)
+        self.assertNotIn("private.invalid", message)
+
+    def test_untrusted_error_bodies_are_never_echoed(self):
+        for raw in ("private-token", '"private-token"', '["private-token"]',
+                    '{"message":"private-token","details":[{"debug":{"error":"private-token"}}]}',
+                    '{"error":"private-token"}', '{"code":"private-token"}'):
+            with self.subTest(raw=raw):
+                error = urllib.error.HTTPError("https://x.invalid", 500, "x", {}, io.BytesIO(raw.encode()))
+                self.assertNotIn("private-token", self.run_with_failure("/api/listAgents", FakeBackend.fail(error)))
 
 
 class ClientVersionTest(unittest.TestCase):
@@ -381,7 +490,7 @@ class ClientVersionTest(unittest.TestCase):
 
 
 class ArgumentTest(unittest.TestCase):
-    def test_invalid_arguments_fail_before_opening_a_session(self):
+    def test_invalid_arguments_fail_before_contacting_grok_bot(self):
         for args in (
             ["send", "--prompt", "Hello"],
             ["send", "--name", "Reed", "--id", "agent-1", "--prompt", "Hello"],
@@ -392,13 +501,11 @@ class ArgumentTest(unittest.TestCase):
             ["chat", "--name", "Reed", "--prompt", "Hello", "--timeout", "0"],
             ["transcript", "--name", "Reed", "--limit", "-1"],
         ):
-            with self.subTest(args=args), patch.object(grokbot.sys, "argv", ["grokbot.py", *args]), patch.object(grokbot, "_session") as session, contextlib.redirect_stderr(io.StringIO()):
-                try:
-                    with self.assertRaises(SystemExit) as caught:
-                        grokbot.main()
-                    self.assertEqual(caught.exception.code, 2)
-                finally:
-                    session.assert_not_called()
+            with self.subTest(args=args):
+                bot = FakeGrokBot()
+                code, _, _ = bot.run(*args)
+                self.assertEqual(code, 2)
+                self.assertEqual(bot.backend.requests, [])
 
 
 if __name__ == "__main__":
