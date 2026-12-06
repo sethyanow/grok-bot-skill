@@ -10,9 +10,51 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
+import urllib.parse
 import uuid
 
 import grokbot
+
+# Key names match a live EnsureSandBox reply. Values are synthetic.
+ENSURE_SANDBOX_REPLY = {
+    "cluster": "us0",
+    "tenantId": "fake-tenant",
+    "podId": "fake-pod",
+    "vncUrl": "https://vnc.invalid",
+    "terminalsFolder": "/fake/terminals",
+    "imageUpdateAvailable": False,
+    "gatewayUrl": "https://gateway.invalid",
+    "gatewayToken": "fake-gateway-token",
+    "forkVncBaseUrl": "https://fork-vnc.invalid",
+    "runState": "SAND_BOX_RUN_STATE_RUNNING",
+    "egressTunnelOwnership": True,
+    "image": {"registryTag": "fake-tag", "staticSnapshotPath": "fake-snapshot"},
+    "gatewayPortToken": "fake-port-token",
+    "egressTunnelPortToken": "fake-egress-token",
+    "forkVncPortToken": "fake-fork-vnc-token",
+    "credentialsRefreshAfterSeconds": 3600,
+}
+
+
+class FakeBackend:
+    """Replaces urlopen. Routes requests by URL path and records them."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        path = urllib.parse.urlsplit(request.full_url).path
+        if path not in self.routes:
+            raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, io.BytesIO(b"{}"))
+        route = self.routes[path]
+        body = json.loads(request.data) if request.data else None
+        reply = route(body) if callable(route) else route
+        return io.BytesIO(json.dumps(reply).encode())
+
+    def requests_to(self, path):
+        return [r for r in self.requests if urllib.parse.urlsplit(r.full_url).path == path]
 
 
 class SessionTest(unittest.TestCase):
@@ -212,6 +254,35 @@ class ErrorTest(unittest.TestCase):
                     self.assertNotIn("private-url", str(caught.exception))
             with patch.object(grokbot.urllib.request, "urlopen", return_value=io.BytesIO(b"not-json")), self.assertRaises(grokbot.GrokBotError):
                 call()
+
+
+class GatewayAuthTest(unittest.TestCase):
+    def gateway_headers(self, reply):
+        backend = FakeBackend({
+            "/aiserver.v1.GrokBotService/EnsureSandBox": reply,
+            "/api/listAgents": {"agents": []},
+        })
+        with patch.object(grokbot.urllib.request, "urlopen", backend):
+            grokbot._list_agents(grokbot._ensure_box("fake-access"))
+        (request,) = backend.requests_to("/api/listAgents")
+        return {name.lower(): value for name, value in request.header_items()}
+
+    def test_port_token_reply_authenticates_gateway_with_port_token(self):
+        headers = self.gateway_headers(ENSURE_SANDBOX_REPLY)
+        self.assertEqual(headers["x-anyrun-port-token"], "fake-port-token")
+        self.assertEqual(headers["authorization"], "Bearer fake-gateway-token")
+        self.assertNotIn("x-anyrun-network-token", headers)
+
+    def test_network_token_reply_authenticates_gateway_with_network_token(self):
+        reply = dict(ENSURE_SANDBOX_REPLY, networkToken="fake-network-token", gatewayPortToken="")
+        headers = self.gateway_headers(reply)
+        self.assertEqual(headers["x-anyrun-network-token"], "fake-network-token")
+        self.assertNotIn("x-anyrun-port-token", headers)
+
+    def test_reply_without_gateway_credentials_is_reported_as_starting(self):
+        reply = dict(ENSURE_SANDBOX_REPLY, gatewayPortToken="", gatewayToken="")
+        with self.assertRaisesRegex(grokbot.GrokBotError, "starting"):
+            self.gateway_headers(reply)
 
 
 class ArgumentTest(unittest.TestCase):

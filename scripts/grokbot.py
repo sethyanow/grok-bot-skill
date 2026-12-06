@@ -230,24 +230,31 @@ def _ensure_box(access_token: str) -> dict[str, str]:
     gateway_url = box.get("gatewayUrl") or box.get("gateway_url")
     gateway_token = box.get("gatewayToken") or box.get("gateway_token")
     network_token = box.get("networkToken") or box.get("network_token")
-    if not gateway_url or not gateway_token or not network_token:
+    port_token = box.get("gatewayPortToken")
+    if not gateway_url or not gateway_token or not (network_token or port_token):
         raise GrokBotError("EnsureSandBox did not return a gateway URL and tokens. Is the computer still starting?")
     return {
         "gateway_url": str(gateway_url).rstrip("/"),
         "gateway_token": str(gateway_token),
-        "network_token": str(network_token),
+        "network_token": str(network_token or ""),
+        "port_token": str(port_token or ""),
         "cluster": str(box.get("cluster") or ""),
         "pod_id": str(box.get("podId") or box.get("pod_id") or ""),
     }
 
 
+def _gateway_auth_headers(box: dict[str, str]) -> dict[str, str]:
+    # Newer boxes return an empty networkToken and expect the port token instead.
+    if box.get("network_token"):
+        tunnel = {"x-anyrun-network-token": box["network_token"]}
+    else:
+        tunnel = {"x-anyrun-port-token": box["port_token"]}
+    return {"Authorization": f"Bearer {box['gateway_token']}", **tunnel}
+
+
 def _gateway(box: dict[str, str], path: str, body: dict[str, Any] | None = None) -> Any:
     url = box["gateway_url"] + path
-    headers = {
-        "Authorization": f"Bearer {box['gateway_token']}",
-        "x-anyrun-network-token": box["network_token"],
-        "Content-Type": "application/json",
-    }
+    headers = {**_gateway_auth_headers(box), "Content-Type": "application/json"}
     req = urllib.request.Request(
         url,
         data=json.dumps({} if body is None else body).encode(),
@@ -371,10 +378,7 @@ def cmd_status(_: argparse.Namespace) -> None:
 
 def _gateway_get(box: dict[str, str], path: str) -> Any:
     url = box["gateway_url"] + path
-    headers = {
-        "Authorization": f"Bearer {box['gateway_token']}",
-        "x-anyrun-network-token": box["network_token"],
-    }
+    headers = _gateway_auth_headers(box)
     req = urllib.request.Request(url, method="GET", headers=headers)
     return _request_json(req, path, timeout=30)
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Authenticate gateway calls with `gatewayPortToken` when `EnsureSandBox` returns no `networkToken`. Without this, `list` and the health check fail with HTTP 404.
+
 ## 1.0.1 - 2026-11-07
 
 - Support raw base64 session tokens and the active account in `cursor-accounts`, while retaining legacy scoped-token support.
