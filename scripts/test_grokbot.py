@@ -1,9 +1,9 @@
 import argparse
 import base64
 import contextlib
-import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -35,6 +35,70 @@ ENSURE_SANDBOX_REPLY = {
     "credentialsRefreshAfterSeconds": 3600,
 }
 
+# Encrypted with `openssl kdf` and `openssl enc`, not with the code under test.
+# All decrypt to "synthetic-access-token" unless noted.
+KEYCHAIN_PASSWORD = "synthetic-keychain-password"
+KWALLET_PASSWORD = "synthetic-kwallet-password"
+MAC_TOKEN = "djEwNfkg9T4qTl3z8IuIVMJXFx0Y1jP8cK8Mu6xNoAHWOtQ="  # v10, Keychain password, 1003 iterations
+LINUX_TOKEN = "djExR9EK3UHoZgrNA9K409AoBDcr2DwoDlsBxapucGMYv9E="  # v11, KWallet password, 1 iteration
+MAC_TOKENS_WITH_INVALID_PLAINTEXT = (
+    "djEwRVDplftlg8FDuOAxAfSw/A==",  # padding only, so the token is empty
+    "djEwG0wME2k5q3yi1zPJOuSTDA==",  # not UTF-8 after unpadding
+    "djEwELOj82Tv81OGV8Nh5wr0Vw==",  # invalid padding
+)
+
+FAKE_KEYRING_COMMANDS = {
+    "security": ("find-generic-password -s Grok Bot Safe Storage -a Grok Bot Key -w", KEYCHAIN_PASSWORD),
+    "kwallet-query": ("-r Chromium Safe Storage -f Chromium Keys kdewallet", KWALLET_PASSWORD),
+}
+
+
+class AppHome:
+    """A temporary home directory with Grok Bot app files and fake keyring commands.
+
+    The fake commands shadow the real ones on PATH, so tests never read a real keyring.
+    """
+
+    APP_DIRS = {"darwin": "Library/Application Support/Grok Bot", "linux": ".config/Grok Bot"}
+
+    def __init__(self, platform, *, keyring_unlocked=True, xdg_config_home=False):
+        self.platform = platform
+        self.keyring_unlocked = keyring_unlocked
+        self.xdg_config_home = xdg_config_home
+
+    def __enter__(self):
+        self.stack = contextlib.ExitStack()
+        home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        for command, (expected_args, password) in FAKE_KEYRING_COMMANDS.items():
+            script = bin_dir / command
+            if self.keyring_unlocked:
+                script.write_text(f'#!/bin/sh\n[ "$*" = "{expected_args}" ] || exit 44\nprintf "%s\\n" "{password}"\n')
+            else:
+                script.write_text("#!/bin/sh\nexit 1\n")
+            script.chmod(0o755)
+        self.stack.enter_context(patch.dict(os.environ, {"HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}))
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        if self.xdg_config_home:
+            os.environ["XDG_CONFIG_HOME"] = str(home / "xdg")
+            self.app_dir = home / "xdg" / "Grok Bot"
+        else:
+            self.app_dir = home / self.APP_DIRS.get(self.platform, "unused")
+        self.app_dir.mkdir(parents=True)
+        self.stack.enter_context(patch.object(grokbot.sys, "platform", self.platform))
+        return self
+
+    def __exit__(self, *exc):
+        return self.stack.__exit__(*exc)
+
+    def write(self, name, value):
+        (self.app_dir / name).write_text(value if isinstance(value, str) else json.dumps(value))
+
+
+def accounts_store(token):
+    return {"cursor-accounts": json.dumps({"active": "current", "accounts": {"current": {"cursor-access-token": token}}})}
+
 
 class FakeBackend:
     """Replaces urlopen. Routes requests by URL path and records them."""
@@ -58,23 +122,12 @@ class FakeBackend:
 
 
 class SessionTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.password = "synthetic-keychain-password"
-        key = hashlib.pbkdf2_hmac("sha1", cls.password.encode(), b"saltysalt", 1003, 16)
-        encrypted = subprocess.run(
-            ["openssl", "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", (b" " * 16).hex()],
-            input=b"synthetic-access-token", capture_output=True, check=True,
-        ).stdout
-        cls.blob = base64.b64encode(b"v10" + encrypted).decode()
+    blob = MAC_TOKEN
 
-    def decrypt(self, value):
-        with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "sand-secrets.json").write_text(json.dumps(value))
-            with patch.object(grokbot, "APP_DIR", Path(directory)), patch.object(
-                grokbot.subprocess, "check_output", return_value=self.password + "\n"
-            ):
-                return grokbot._decrypt_access_token()
+    def decrypt(self, value, platform="darwin"):
+        with AppHome(platform) as app:
+            app.write("sand-secrets.json", value)
+            return grokbot._decrypt_access_token()
 
     def test_legacy_scoped_token(self):
         self.assertEqual(self.decrypt({"cursor-access-token": "scoped:v1:" + "a" * 64 + ":" + self.blob}), "synthetic-access-token")
@@ -110,16 +163,37 @@ class SessionTest(unittest.TestCase):
                 self.decrypt(value)
 
     def test_empty_or_invalid_decrypted_text_is_rejected(self):
-        for plaintext in (b"", b"\x10" * 16, b"\xff" + b"\x0f" * 15, b"text" + b"\x00" * 12):
-            with self.subTest(plaintext=plaintext), patch.object(
-                grokbot.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, plaintext)
-            ), self.assertRaises(grokbot.GrokBotError):
-                self.decrypt({"cursor-access-token": "scoped:v1:" + "a" * 64 + ":" + self.blob})
+        for blob in MAC_TOKENS_WITH_INVALID_PLAINTEXT:
+            with self.subTest(blob=blob), self.assertRaises(grokbot.GrokBotError):
+                self.decrypt({"cursor-access-token": "scoped:v1:" + "a" * 64 + ":" + blob})
 
     def test_missing_store_has_actionable_error(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            grokbot, "APP_DIR", Path(directory)
-        ), self.assertRaisesRegex(grokbot.GrokBotError, "Open Grok Bot"):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), AppHome(platform), self.assertRaisesRegex(grokbot.GrokBotError, "Open Grok Bot"):
+                grokbot._decrypt_access_token()
+
+    def test_linux_kwallet_session(self):
+        self.assertEqual(self.decrypt(accounts_store(LINUX_TOKEN), platform="linux"), "synthetic-access-token")
+
+    def test_linux_app_files_follow_xdg_config_home(self):
+        with AppHome("linux", xdg_config_home=True) as app:
+            app.write("sand-secrets.json", accounts_store(LINUX_TOKEN))
+            self.assertEqual(grokbot._decrypt_access_token(), "synthetic-access-token")
+
+    def test_locked_keyring_has_actionable_error(self):
+        for platform, token, keyring in (("darwin", MAC_TOKEN, "Keychain"), ("linux", LINUX_TOKEN, "KWallet")):
+            with self.subTest(platform=platform), AppHome(platform, keyring_unlocked=False) as app:
+                app.write("sand-secrets.json", accounts_store(token))
+                with self.assertRaisesRegex(grokbot.GrokBotError, keyring):
+                    grokbot._decrypt_access_token()
+
+    def test_token_from_another_keyring_is_reported_as_unsupported(self):
+        for platform, token in (("linux", MAC_TOKEN), ("darwin", LINUX_TOKEN)):
+            with self.subTest(platform=platform), self.assertRaisesRegex(grokbot.GrokBotError, "not supported"):
+                self.decrypt(accounts_store(token), platform=platform)
+
+    def test_unsupported_platform_is_reported(self):
+        with AppHome("win32"), self.assertRaisesRegex(grokbot.GrokBotError, "macOS and Linux"):
             grokbot._decrypt_access_token()
 
 
@@ -285,26 +359,25 @@ class GatewayAuthTest(unittest.TestCase):
 
 
 class ClientVersionTest(unittest.TestCase):
-    def sent_version(self, status_file_text):
+    def sent_version(self, platform, status_file_text):
         backend = FakeBackend({"/Service/Method": {}})
-        with tempfile.TemporaryDirectory() as directory:
+        with AppHome(platform) as app, patch.object(grokbot.urllib.request, "urlopen", backend):
             if status_file_text is not None:
-                (Path(directory) / "desktop-status.json").write_text(status_file_text)
-            with patch.object(grokbot, "APP_DIR", Path(directory)), patch.object(
-                grokbot.urllib.request, "urlopen", backend
-            ):
-                grokbot._connect("fake-access", "Service", "Method")
+                app.write("desktop-status.json", status_file_text)
+            grokbot._connect("fake-access", "Service", "Method")
         (request,) = backend.requests
         return dict(request.header_items())["X-cursor-client-version"]
 
     def test_backend_calls_send_the_installed_app_version(self):
         status = {"version": 1, "pid": 1, "signedIn": True, "startedAtMs": 1, "appVersion": "4.5.6"}
-        self.assertEqual(self.sent_version(json.dumps(status)), "4.5.6")
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform):
+                self.assertEqual(self.sent_version(platform, json.dumps(status)), "4.5.6")
 
     def test_unreadable_app_status_still_sends_a_version(self):
         for text in (None, "not-json", "[]", '{"appVersion": 7}', '{"appVersion": ""}'):
             with self.subTest(text=text):
-                self.assertTrue(self.sent_version(text))
+                self.assertTrue(self.sent_version("darwin", text))
 
 
 class ArgumentTest(unittest.TestCase):

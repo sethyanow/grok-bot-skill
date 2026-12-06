@@ -9,6 +9,7 @@ import binascii
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -18,7 +19,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-APP_DIR = Path.home() / "Library/Application Support/Grok Bot"
 BACKEND = "https://api2.cursor.sh"
 # Used when the app has not written desktop-status.json. The backend rejects old versions such as 0.30.0.
 FALLBACK_CLIENT_VERSION = "1.7.0"
@@ -33,31 +33,49 @@ def _die(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def _safe_storage_key() -> bytes:
+def _app_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Grok Bot"
+    if sys.platform.startswith("linux"):
+        return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "Grok Bot"
+    raise GrokBotError(f"Grok Bot sessions are supported on macOS and Linux, not {sys.platform}.")
+
+
+def _keyring_password(command: list[str], failure: str) -> str:
     try:
-        password = subprocess.check_output(
-            [
-                "security",
-                "find-generic-password",
-                "-s",
-                "Grok Bot Safe Storage",
-                "-a",
-                "Grok Bot Key",
-                "-w",
-            ],
-            text=True,
-            stderr=subprocess.PIPE,
-        ).rstrip("\n")
+        return subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL).rstrip("\n")
     except (subprocess.CalledProcessError, OSError) as exc:
+        raise GrokBotError(failure) from exc
+
+
+def _safe_storage_key(envelope: bytes) -> bytes:
+    """Return the AES key for a Chromium safeStorage envelope saved on this platform."""
+    if sys.platform == "darwin" and envelope == b"v10":
+        password = _keyring_password(
+            ["security", "find-generic-password", "-s", "Grok Bot Safe Storage", "-a", "Grok Bot Key", "-w"],
+            "Could not read Grok Bot Safe Storage from Keychain. Unlock the login keychain and retry.",
+        )
+        iterations = 1003
+    elif sys.platform.startswith("linux") and envelope == b"v11":
+        # On KDE, the app stores its safeStorage password in KWallet under Chromium's default name.
+        password = _keyring_password(
+            ["kwallet-query", "-r", "Chromium Safe Storage", "-f", "Chromium Keys", "kdewallet"],
+            "Could not read Chromium Safe Storage from KWallet. Unlock the kdewallet wallet and retry. "
+            "GNOME Keyring and other Linux keyrings are not supported yet.",
+        )
+        iterations = 1
+    else:
         raise GrokBotError(
-            "Could not read Grok Bot Safe Storage from Keychain. Unlock the login keychain and retry."
-        ) from exc
-    return hashlib.pbkdf2_hmac("sha1", password.encode(), b"saltysalt", 1003, dklen=16)
+            f"This Grok Bot session uses a {envelope.decode(errors='replace')} keyring envelope on {sys.platform}, "
+            "which is not supported. Supported keyrings: macOS Keychain and KDE KWallet."
+        )
+    return hashlib.pbkdf2_hmac("sha1", password.encode(), b"saltysalt", iterations, dklen=16)
 
 
-def _decrypt_v10(raw: bytes) -> str:
-    if not raw.startswith(b"v10") or len(raw) <= 3 or (len(raw) - 3) % 16:
-        raise GrokBotError("Grok Bot access token is not in the expected v10 envelope.")
+def _decrypt_envelope(raw: bytes) -> str:
+    envelope = raw[:3]
+    if envelope not in (b"v10", b"v11") or len(raw) <= 3 or (len(raw) - 3) % 16:
+        raise GrokBotError("Grok Bot access token is not in the expected v10 or v11 envelope.")
     proc = subprocess.run(
         [
             "openssl",
@@ -65,7 +83,7 @@ def _decrypt_v10(raw: bytes) -> str:
             "-aes-128-cbc",
             "-d",
             "-K",
-            _safe_storage_key().hex(),
+            _safe_storage_key(envelope).hex(),
             "-iv",
             (b" " * 16).hex(),
             "-nopad",
@@ -95,7 +113,7 @@ def _unexpected_token() -> GrokBotError:
     return GrokBotError(
         "Grok Bot access token is missing or in an unexpected format. "
         "Update this skill and select the signed-in account in Grok Bot. "
-        "Do not share sand-secrets.json or Keychain contents."
+        "Do not share sand-secrets.json or keyring contents."
     )
 
 
@@ -108,12 +126,12 @@ def _ciphertext_from_stored(stored: str) -> bytes:
         except (ValueError, binascii.Error) as exc:
             raise _unexpected_token() from exc
         return raw
-    # App 0.23+: Chromium v10 blob as raw base64 (djEw…)
+    # App 0.23+: Chromium v10 (macOS) or v11 (Linux) blob as raw base64
     try:
         raw = base64.b64decode(stored, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise _unexpected_token() from exc
-    if raw.startswith(b"v10"):
+    if raw[:3] in (b"v10", b"v11"):
         return raw
     raise _unexpected_token()
 
@@ -153,7 +171,7 @@ def _stored_access_token(secrets: dict[str, Any]) -> str:
 
 def _decrypt_access_token() -> str:
     try:
-        secrets = json.loads((APP_DIR / "sand-secrets.json").read_text())
+        secrets = json.loads((_app_dir() / "sand-secrets.json").read_text())
     except FileNotFoundError as exc:
         raise GrokBotError(
             "No saved Grok Bot session found. Open Grok Bot and sign in with Cursor. "
@@ -166,14 +184,14 @@ def _decrypt_access_token() -> str:
     if not isinstance(secrets, dict):
         raise _unexpected_token()
     try:
-        return _decrypt_v10(_ciphertext_from_stored(_stored_access_token(secrets)))
+        return _decrypt_envelope(_ciphertext_from_stored(_stored_access_token(secrets)))
     except OSError as exc:
         raise GrokBotError("Could not run OpenSSL to decrypt the saved Grok Bot session.") from exc
 
 
 def _client_version() -> str:
     try:
-        status = json.loads((APP_DIR / "desktop-status.json").read_text())
+        status = json.loads((_app_dir() / "desktop-status.json").read_text())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return FALLBACK_CLIENT_VERSION
     version = status.get("appVersion") if isinstance(status, dict) else None

@@ -33,11 +33,14 @@ Then ask Cursor: **“list my Grok Bots”** or **“message Reed”**.
 
 ## Requirements
 
-- macOS with the **Grok Bot** desktop app installed and signed in
+- The **Grok Bot** desktop app installed and signed in, on one of:
+  - macOS, with the session key in Keychain
+  - Linux on KDE, with the session key in KWallet. GNOME Keyring and other Linux keyrings are not supported yet.
 - An eligible plan (SuperGrok Heavy, Cursor Ultra, or Cursor Teams Premium)
-- Python 3.10 or newer, plus macOS `security` and `openssl` commands. No pip packages are needed.
+- Python 3.10 or newer and `openssl`. No pip packages are needed.
+- The keyring command for your platform: `security` on macOS, `kwallet-query` on Linux.
 
-The CLI uses your local Grok Bot session. It never prints tokens, gateway URLs, or Keychain material.
+The CLI uses your local Grok Bot session. It never prints tokens, gateway URLs, or keyring material.
 
 ## What you can do
 
@@ -89,10 +92,13 @@ The CLI reads both legacy `scoped:v1:` tokens and the active account in the
 newer `cursor-accounts` store. It does not choose an inactive saved account or
 fall back to a stale legacy token when a saved-account store is present.
 
+The app keeps its files in `~/Library/Application Support/Grok Bot` on macOS and
+in `$XDG_CONFIG_HOME/Grok Bot` (default `~/.config/Grok Bot`) on Linux.
+
 If no saved session exists, open Grok Bot and sign in with Cursor. If the app
 is already signed in, fully quit and reopen it to save the session. For an
 unexpected-format error, update this skill and select your signed-in account
-in the app. Never paste `sand-secrets.json` or Keychain contents into an issue.
+in the app. Never paste `sand-secrets.json` or keyring contents into an issue.
 
 ## Development
 
@@ -103,7 +109,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
 Tests use synthetic credentials and simulated HTTP responses. They do not
-access your Keychain, contact Grok Bot, or send messages. OpenSSL is required
+access your keyring, contact Grok Bot, or send messages. OpenSSL is required
 for the encrypted-session fixtures.
 
 ## Why this exists
@@ -118,7 +124,7 @@ Grok Bot teammates live on a shared cloud computer. The official path is the des
 
 - Do not paste passwords, API keys, or 2FA into prompts. Take over **Agent Computer** in the Grok Bot app instead.
 - Separate bots are not a security boundary — they share one computer.
-- The CLI decrypts the local session only to call the API. Treat `sand-secrets.json` and Keychain as secrets.
+- The CLI decrypts the local session only to call the API. Treat `sand-secrets.json` and your keyring as secrets.
 
 ## Discover
 

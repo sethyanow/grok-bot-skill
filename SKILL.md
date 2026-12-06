@@ -40,7 +40,7 @@ python3 "$SCRIPT" create --name Reed --title "Chief of staff" --description "Dra
 python3 "$SCRIPT" transcript --name Reed --limit 20
 ```
 
-Output is JSON. Summarize it for the user. Never paste tokens, gateway URLs, or raw keychain material into chat.
+Output is JSON. Summarize it for the user. Never paste tokens, gateway URLs, or raw keyring material into chat.
 
 ## Create rules
 
@@ -68,7 +68,7 @@ After create, send one concrete first task with `chat` unless the user only want
 
 ## Safety
 
-- The CLI decrypts the Grok Bot session from Keychain and `sand-secrets.json`. Treat that as a secret broker. Never print or log tokens.
+- The CLI decrypts the Grok Bot session from `sand-secrets.json` with a key from the system keyring (Keychain on macOS, KWallet on Linux). Treat that as a secret broker. Never print or log tokens.
 - All of a user's bots share one cloud computer. Do not treat separate bots as a security boundary.
 - This is not the Cursor Cloud Agents API (`api.cursor.com/v1/agents`). Do not create a coding cloud agent when the user asked for a Grok Bot.
 
@@ -77,8 +77,10 @@ After create, send one concrete first task with `chat` unless the user only want
 | Symptom | What to do |
 |---|---|
 | No saved session | Open Grok Bot and sign in with Cursor. If already signed in, fully quit and reopen the app so it saves the session |
-| Unexpected token format / no active account | Update this skill, then select the signed-in account in Grok Bot. The CLI supports legacy scoped tokens and the active entry in the newer saved-account store. Never request the contents of `sand-secrets.json` or a Keychain dump |
-| Keychain read failed | Ask them to unlock the login keychain and retry |
+| Unexpected token format / no active account | Update this skill, then select the signed-in account in Grok Bot. The CLI supports legacy scoped tokens and the active entry in the newer saved-account store. Never request the contents of `sand-secrets.json` or a keyring dump |
+| Keychain read failed (macOS) | Ask them to unlock the login keychain and retry |
+| KWallet read failed (Linux) | Ask them to unlock the `kdewallet` wallet and retry. GNOME Keyring is not supported yet |
+| Keyring envelope not supported | The app saved the session with a keyring this CLI cannot read. Tell the user. Do not try to work around it |
 | Access not granted | Eligible plans: SuperGrok Heavy, Cursor Ultra, Cursor Teams Premium |
 | Computer still starting | Wait and rerun `status` until box is running |
 | No bot with that name | `list` and confirm the name |
