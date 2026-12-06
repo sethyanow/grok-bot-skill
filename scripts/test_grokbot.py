@@ -1,17 +1,14 @@
-import argparse
-import base64
 import contextlib
 import io
 import json
 import os
-from pathlib import Path
-import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 import urllib.error
 import urllib.parse
 import uuid
+from pathlib import Path
+from unittest.mock import patch
 
 import grokbot
 
@@ -53,13 +50,14 @@ FAKE_KEYRING_COMMANDS = {
 }
 
 
+APP_DIRS = {"darwin": "Library/Application Support/Grok Bot", "linux": ".config/Grok Bot"}
+
+
 class AppHome:
     """A temporary home directory with Grok Bot app files and fake keyring commands.
 
     The fake commands shadow the real ones on PATH, so tests never read a real keyring.
     """
-
-    APP_DIRS = {"darwin": "Library/Application Support/Grok Bot", "linux": ".config/Grok Bot"}
 
     def __init__(self, platform, *, keyring_unlocked=True, xdg_config_home=False):
         self.platform = platform
@@ -84,7 +82,7 @@ class AppHome:
             os.environ["XDG_CONFIG_HOME"] = str(home / "xdg")
             self.app_dir = home / "xdg" / "Grok Bot"
         else:
-            self.app_dir = home / self.APP_DIRS.get(self.platform, "unused")
+            self.app_dir = home / APP_DIRS.get(self.platform, "unused")
         self.app_dir.mkdir(parents=True)
         self.stack.enter_context(patch.object(grokbot.sys, "platform", self.platform))
         return self
