@@ -18,9 +18,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-SECRETS_PATH = Path.home() / "Library/Application Support/Grok Bot/sand-secrets.json"
+APP_DIR = Path.home() / "Library/Application Support/Grok Bot"
 BACKEND = "https://api2.cursor.sh"
-CLIENT_VERSION = "0.30.0"
+# Used when the app has not written desktop-status.json. The backend rejects old versions such as 0.30.0.
+FALLBACK_CLIENT_VERSION = "1.7.0"
 
 
 class GrokBotError(RuntimeError):
@@ -152,7 +153,7 @@ def _stored_access_token(secrets: dict[str, Any]) -> str:
 
 def _decrypt_access_token() -> str:
     try:
-        secrets = json.loads(SECRETS_PATH.read_text())
+        secrets = json.loads((APP_DIR / "sand-secrets.json").read_text())
     except FileNotFoundError as exc:
         raise GrokBotError(
             "No saved Grok Bot session found. Open Grok Bot and sign in with Cursor. "
@@ -170,6 +171,15 @@ def _decrypt_access_token() -> str:
         raise GrokBotError("Could not run OpenSSL to decrypt the saved Grok Bot session.") from exc
 
 
+def _client_version() -> str:
+    try:
+        status = json.loads((APP_DIR / "desktop-status.json").read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return FALLBACK_CLIENT_VERSION
+    version = status.get("appVersion") if isinstance(status, dict) else None
+    return version if isinstance(version, str) and version else FALLBACK_CLIENT_VERSION
+
+
 def _connect(access_token: str, service: str, method: str, body: dict[str, Any] | None = None) -> Any:
     url = f"{BACKEND}/{service}/{method}"
     headers = {
@@ -177,7 +187,7 @@ def _connect(access_token: str, service: str, method: str, body: dict[str, Any] 
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
         "x-cursor-client-type": "sand",
-        "x-cursor-client-version": CLIENT_VERSION,
+        "x-cursor-client-version": _client_version(),
         "x-sand-box-namespace": "prod",
         "x-ghost-mode": "false",
     }

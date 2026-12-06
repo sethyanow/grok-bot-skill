@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Send the installed app version from `desktop-status.json` as the client version. The backend rejects the old hardcoded `0.30.0` with HTTP 401.
 - Authenticate gateway calls with `gatewayPortToken` when `EnsureSandBox` returns no `networkToken`. Without this, `list` and the health check fail with HTTP 404.
 
 ## 1.0.1 - 2026-11-07

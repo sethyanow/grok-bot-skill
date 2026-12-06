@@ -70,9 +70,8 @@ class SessionTest(unittest.TestCase):
 
     def decrypt(self, value):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sand-secrets.json"
-            path.write_text(json.dumps(value))
-            with patch.object(grokbot, "SECRETS_PATH", path), patch.object(
+            (Path(directory) / "sand-secrets.json").write_text(json.dumps(value))
+            with patch.object(grokbot, "APP_DIR", Path(directory)), patch.object(
                 grokbot.subprocess, "check_output", return_value=self.password + "\n"
             ):
                 return grokbot._decrypt_access_token()
@@ -119,7 +118,7 @@ class SessionTest(unittest.TestCase):
 
     def test_missing_store_has_actionable_error(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
-            grokbot, "SECRETS_PATH", Path(directory) / "missing.json"
+            grokbot, "APP_DIR", Path(directory)
         ), self.assertRaisesRegex(grokbot.GrokBotError, "Open Grok Bot"):
             grokbot._decrypt_access_token()
 
@@ -283,6 +282,29 @@ class GatewayAuthTest(unittest.TestCase):
         reply = dict(ENSURE_SANDBOX_REPLY, gatewayPortToken="", gatewayToken="")
         with self.assertRaisesRegex(grokbot.GrokBotError, "starting"):
             self.gateway_headers(reply)
+
+
+class ClientVersionTest(unittest.TestCase):
+    def sent_version(self, status_file_text):
+        backend = FakeBackend({"/Service/Method": {}})
+        with tempfile.TemporaryDirectory() as directory:
+            if status_file_text is not None:
+                (Path(directory) / "desktop-status.json").write_text(status_file_text)
+            with patch.object(grokbot, "APP_DIR", Path(directory)), patch.object(
+                grokbot.urllib.request, "urlopen", backend
+            ):
+                grokbot._connect("fake-access", "Service", "Method")
+        (request,) = backend.requests
+        return dict(request.header_items())["X-cursor-client-version"]
+
+    def test_backend_calls_send_the_installed_app_version(self):
+        status = {"version": 1, "pid": 1, "signedIn": True, "startedAtMs": 1, "appVersion": "4.5.6"}
+        self.assertEqual(self.sent_version(json.dumps(status)), "4.5.6")
+
+    def test_unreadable_app_status_still_sends_a_version(self):
+        for text in (None, "not-json", "[]", '{"appVersion": 7}', '{"appVersion": ""}'):
+            with self.subTest(text=text):
+                self.assertTrue(self.sent_version(text))
 
 
 class ArgumentTest(unittest.TestCase):
