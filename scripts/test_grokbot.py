@@ -49,6 +49,16 @@ FAKE_KEYRING_COMMANDS = {
     "kwallet-query": ("-r Chromium Safe Storage -f Chromium Keys kdewallet", KWALLET_PASSWORD),
 }
 
+# kwallet-query is a Qt program. With no display it exits before it reads the wallet,
+# unless Qt is told to use a platform that needs no display.
+HEADLESS_QT_CHECKS = {
+    "kwallet-query": (
+        'if [ -z "$DISPLAY$WAYLAND_DISPLAY" ] && [ "$QT_QPA_PLATFORM" != offscreen ]; then\n'
+        '  echo "qt.qpa.xcb: could not connect to display" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+    ),
+}
 
 APP_DIRS = {"darwin": "Library/Application Support/Grok Bot", "linux": ".config/Grok Bot"}
 
@@ -72,12 +82,16 @@ class AppHome:
         for command, (expected_args, password) in FAKE_KEYRING_COMMANDS.items():
             script = bin_dir / command
             if self.keyring_unlocked:
-                script.write_text(f'#!/bin/sh\n[ "$*" = "{expected_args}" ] || exit 44\nprintf "%s\\n" "{password}"\n')
+                script.write_text(
+                    f'#!/bin/sh\n{HEADLESS_QT_CHECKS.get(command, "")}'
+                    f'[ "$*" = "{expected_args}" ] || exit 44\nprintf "%s\\n" "{password}"\n'
+                )
             else:
-                script.write_text("#!/bin/sh\nexit 1\n")
+                script.write_text(f'#!/bin/sh\necho "{password}"\necho "{command}: synthetic-access-token" >&2\nexit 1\n')
             script.chmod(0o755)
         self.stack.enter_context(patch.dict(os.environ, {"HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}))
-        os.environ.pop("XDG_CONFIG_HOME", None)
+        for name in ("XDG_CONFIG_HOME", "DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+            os.environ.pop(name, None)
         if self.xdg_config_home:
             os.environ["XDG_CONFIG_HOME"] = str(home / "xdg")
             self.app_dir = home / "xdg" / "Grok Bot"
@@ -182,11 +196,13 @@ class FakeGrokBot:
                 self.transcript.append({"id": "reply-1", "kind": "message", "role": "assistant", "text": "Done"})
         return [dict(agent) for agent in self.agents]
 
-    def run(self, *argv, platform="linux"):
+    def run(self, *argv, platform="linux", keyring_unlocked=True):
         """Run the CLI. Return the exit code, parsed stdout, and stderr."""
         stdout, stderr = io.StringIO(), io.StringIO()
         code = 0
-        with AppHome(platform) as app, patch.object(grokbot.urllib.request, "urlopen", self.backend), patch.object(
+        with AppHome(platform, keyring_unlocked=keyring_unlocked) as app, patch.object(
+            grokbot.urllib.request, "urlopen", self.backend
+        ), patch.object(
             grokbot.sys, "argv", ["grokbot.py", *argv]
         ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             app.write("sand-secrets.json", accounts_store(MAC_TOKEN if platform == "darwin" else LINUX_TOKEN))
@@ -282,7 +298,7 @@ class SessionTest(unittest.TestCase):
 
 
 class StatusTest(unittest.TestCase):
-    def test_status_reports_access_box_and_health(self):
+    def test_status_reports_access_box_and_health_without_a_display(self):
         for platform in ("darwin", "linux"):
             with self.subTest(platform=platform):
                 code, output, _ = FakeGrokBot().run("status", platform=platform)
@@ -290,6 +306,18 @@ class StatusTest(unittest.TestCase):
                 self.assertEqual(output["access"], "SAND_ACCESS_STATE_GRANTED")
                 self.assertEqual(output["box"], "SAND_BOX_RUN_STATE_RUNNING")
                 self.assertTrue(output["health"]["ok"])
+
+    def test_keyring_failure_reports_exit_status_without_command_output(self):
+        for platform, command in (("darwin", "security"), ("linux", "kwallet-query")):
+            with self.subTest(platform=platform):
+                code, output, stderr = FakeGrokBot().run("status", platform=platform, keyring_unlocked=False)
+                self.assertEqual(code, 1)
+                self.assertIsNone(output)
+                message = json.loads(stderr)["error"]
+                self.assertNotIn("synthetic-access-token", stderr)
+                self.assertNotIn(FAKE_KEYRING_COMMANDS[command][1], stderr)
+                self.assertIn(command, message)
+                self.assertIn("status 1", message)
 
     def test_status_reports_box_state_after_waking_it(self):
         bot = FakeGrokBot()

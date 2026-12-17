@@ -78,8 +78,8 @@ After create, send one concrete first task with `chat` unless the user only want
 |---|---|
 | No saved session | Open Grok Bot and sign in with Cursor. If already signed in, fully quit and reopen the app so it saves the session |
 | Unexpected token format / no active account | Update this skill, then select the signed-in account in Grok Bot. The CLI supports legacy scoped tokens and the active entry in the newer saved-account store. Never request the contents of `sand-secrets.json` or a keyring dump |
-| Keychain read failed (macOS) | Ask them to unlock the login keychain and retry |
-| KWallet read failed (Linux) | Ask them to unlock the `kdewallet` wallet and retry. GNOME Keyring is not supported yet |
+| Keychain read failed (macOS) | Check whether `security` could start. If the login keychain is locked, ask them to unlock it and retry |
+| KWallet read failed (Linux) | Check whether `kwallet-query` could start. If the `kdewallet` wallet is locked, ask them to unlock it and retry. GNOME Keyring is not supported yet |
 | Keyring envelope not supported | The app saved the session with a keyring this CLI cannot read. Tell the user. Do not try to work around it |
 | Access not granted | Eligible plans: SuperGrok Heavy, Cursor Ultra, Cursor Teams Premium |
 | Computer still starting | Wait and rerun `status` until box is running |
