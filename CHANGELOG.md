@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read KWallet from a shell with no display, such as SSH or a TTY. Before, `kwallet-query` failed to start and the CLI said the wallet was locked.
+- Report the keyring command and its exit status without printing its output.
 - Add opt-in live tests (`GROKBOT_LIVE=1`) that run `status` and `list` against the signed-in app.
 - Report the box state in `status` after waking the box, not before.
 - Support Linux sessions on KDE. The CLI reads the app files from `$XDG_CONFIG_HOME/Grok Bot` and the key from KWallet.

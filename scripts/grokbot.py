@@ -41,11 +41,16 @@ def _app_dir() -> Path:
     raise GrokBotError(f"Grok Bot sessions are supported on macOS and Linux, not {sys.platform}.")
 
 
-def _keyring_password(command: list[str], failure: str) -> str:
+def _keyring_password(command: list[str], secret: str, hint: str, env: dict[str, str] | None = None) -> str:
     try:
-        return subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL).rstrip("\n")
-    except (subprocess.CalledProcessError, OSError) as exc:
-        raise GrokBotError(failure) from exc
+        # Keyring diagnostics can contain secrets. Only report the command and its status.
+        return subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, env=env).rstrip("\n")
+    except subprocess.CalledProcessError as exc:
+        raise GrokBotError(f"Could not read {secret}: {command[0]} exited with status {exc.returncode}. {hint}") from exc
+    except OSError as exc:
+        raise GrokBotError(f"Could not read {secret}: cannot run {command[0]} ({exc.strerror}). {hint}") from exc
+    except UnicodeDecodeError as exc:
+        raise GrokBotError(f"Could not read {secret}: {command[0]} returned invalid text.") from exc
 
 
 def _safe_storage_key(envelope: bytes) -> bytes:
@@ -53,15 +58,22 @@ def _safe_storage_key(envelope: bytes) -> bytes:
     if sys.platform == "darwin" and envelope == b"v10":
         password = _keyring_password(
             ["security", "find-generic-password", "-s", "Grok Bot Safe Storage", "-a", "Grok Bot Key", "-w"],
-            "Could not read Grok Bot Safe Storage from Keychain. Unlock the login keychain and retry.",
+            "Grok Bot Safe Storage from Keychain",
+            "If the login keychain is locked, unlock it and retry.",
         )
         iterations = 1003
     elif sys.platform.startswith("linux") and envelope == b"v11":
+        # kwallet-query needs a Qt platform even when there is no display.
+        env = None
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
         # On KDE, the app stores its safeStorage password in KWallet under Chromium's default name.
         password = _keyring_password(
             ["kwallet-query", "-r", "Chromium Safe Storage", "-f", "Chromium Keys", "kdewallet"],
-            "Could not read Chromium Safe Storage from KWallet. Unlock the kdewallet wallet and retry. "
+            "Chromium Safe Storage from KWallet",
+            "If the kdewallet wallet is locked, unlock it and retry. "
             "GNOME Keyring and other Linux keyrings are not supported yet.",
+            env=env,
         )
         iterations = 1
     else:
